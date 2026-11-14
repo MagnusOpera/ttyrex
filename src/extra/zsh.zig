@@ -30,16 +30,16 @@ fn comptimeGenerateZshCompletions(comptime os: std.Target.Os.Tag) []const u8 {
 
 fn writeZshCompletions(writer: *std.Io.Writer, comptime os: std.Target.Os.Tag) !void {
     try writer.writeAll(
-        \\#compdef ghostty
+        \\#compdef ttyrex
         \\
         \\_fonts () {
-        \\  local font_list=$(ghostty +list-fonts | grep -Z '^[A-Z]')
+        \\  local font_list=$(ttyrex +list-fonts | grep -Z '^[A-Z]')
         \\  local fonts=(${(f)font_list})
         \\  _describe -t fonts 'fonts' fonts
         \\}
         \\
         \\_themes() {
-        \\  local theme_list=$(ghostty +list-themes | sed -E 's/^(.*) \(.*$/\1/')
+        \\  local theme_list=$(ttyrex +list-themes | sed -E 's/^(.*) \(.*$/\1/')
         \\  local themes=(${(f)theme_list})
         \\  _describe -t themes 'themes' themes
         \\}
