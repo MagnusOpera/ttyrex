@@ -16,6 +16,10 @@ class UpdateController {
         userDriver.viewModel
     }
 
+    var hasUnobtrusiveTarget: Bool {
+        userDriver.hasUnobtrusiveTarget
+    }
+
     /// True if we're installing an update triggered manually.
     var shouldTerminateWithoutWarning: Bool {
         viewModel.state.shouldTerminateWithoutWarning

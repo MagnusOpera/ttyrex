@@ -5,6 +5,48 @@ import SwiftUI
 /// Modifying `NSThemeFrame` can sometimes be unpredictable.
 class TerminalViewContainer: NSView {
     private let terminalView: NSView
+    private lazy var terminalLeading = terminalView.leadingAnchor.constraint(equalTo: leadingAnchor)
+    private lazy var terminalTrailing = terminalView.trailingAnchor.constraint(equalTo: trailingAnchor)
+    private lazy var terminalBottom = terminalView.bottomAnchor.constraint(equalTo: bottomAnchor)
+    private var tabStripContainer: NSView?
+    private var tabStripPosition = TabBarPosition.top
+
+    func positionTabStrip(_ strip: NSView, at position: TabBarPosition) {
+        tabStripContainer?.removeFromSuperview()
+        tabStripContainer = nil
+        tabStripPosition = position
+
+        let width: CGFloat = 178
+        let height: CGFloat = 38
+        terminalLeading.constant = position == .left ? width : 0
+        terminalTrailing.constant = position == .right ? -width : 0
+        terminalBottom.constant = position == .bottom ? -height : 0
+        guard position != .top else { return }
+
+        // Keep the dock outside the window's constraint-based sizing.
+        let container = NSView(frame: tabStripFrame)
+        strip.translatesAutoresizingMaskIntoConstraints = true
+        strip.autoresizingMask = [.width, .height]
+        strip.frame = container.bounds
+        container.addSubview(strip)
+        addSubview(container, positioned: .above, relativeTo: nil)
+        tabStripContainer = container
+    }
+
+    private var tabStripFrame: NSRect {
+        switch tabStripPosition {
+        case .left:
+            NSRect(x: 0, y: 0, width: terminalLeading.constant, height: bounds.height)
+        case .right:
+            NSRect(x: bounds.width + terminalTrailing.constant, y: 0,
+                   width: -terminalTrailing.constant, height: bounds.height)
+        case .bottom:
+            NSRect(x: 0, y: isFlipped ? bounds.height + terminalBottom.constant : 0,
+                   width: bounds.width, height: -terminalBottom.constant)
+        case .top:
+            .zero
+        }
+    }
 
     /// Background color applied with glass effect
     private(set) var glassEffectView: NSView?
@@ -57,9 +99,9 @@ class TerminalViewContainer: NSView {
         terminalView.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
             terminalView.topAnchor.constraint(equalTo: topAnchor),
-            terminalView.leadingAnchor.constraint(equalTo: leadingAnchor),
-            terminalView.bottomAnchor.constraint(equalTo: bottomAnchor),
-            terminalView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            terminalLeading,
+            terminalBottom,
+            terminalTrailing,
         ])
     }
 
@@ -71,6 +113,7 @@ class TerminalViewContainer: NSView {
 
     override func layout() {
         super.layout()
+        if let tabStripContainer { tabStripContainer.frame = tabStripFrame }
         updateGlassEffectTopInsetIfNeeded()
     }
 

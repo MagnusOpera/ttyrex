@@ -6,6 +6,7 @@ import SwiftUI
 /// A compact titlebar backed by the same window groups as native tabs.
 final class CompactTabsTerminalWindow: TransparentTitlebarTerminalWindow {
     private let tabs = CompactTabStripModel()
+    private var installedPosition = TabBarPosition.top
     private var tabRefreshTimer: Timer?
     private var tabStrip: CompactTabHostingView?
     private var stripLeading: NSLayoutConstraint?
@@ -35,6 +36,7 @@ final class CompactTabsTerminalWindow: TransparentTitlebarTerminalWindow {
 
         let strip = CompactTabHostingView(rootView: CompactTabStrip(
             model: tabs,
+            position: .top,
             select: { [weak self] in
                 guard let self, let target = self.tabWindow(numbered: $0), target !== self else { return }
                 self.handOffSelectionHighlight()
@@ -67,8 +69,8 @@ final class CompactTabsTerminalWindow: TransparentTitlebarTerminalWindow {
     override func update() {
         super.update()
         hideNativeTabBar()
-        installTabStrip()
         installContentOverlays()
+        installTabStrip()
     }
 
     override func becomeMain() {
@@ -77,8 +79,8 @@ final class CompactTabsTerminalWindow: TransparentTitlebarTerminalWindow {
         refreshTabs(activating: true)
         super.becomeMain()
         hideNativeTabBar()
-        installTabStrip()
         installContentOverlays()
+        installTabStrip()
     }
 
     override func becomeKey() {
@@ -212,9 +214,22 @@ final class CompactTabsTerminalWindow: TransparentTitlebarTerminalWindow {
     }
 
     private func installTabStrip() {
-        guard styleMask.contains(.titled), let titlebarView, let tabStrip else { return }
+        guard let tabStrip, let container = contentView as? TerminalViewContainer else { return }
+        let position = (NSApp.delegate as? AppDelegate)?.ghostty.config.tabBarPosition ?? .top
+        if installedPosition != position {
+            installedPosition = position
+            tabStrip.removeFromSuperview()
+            var root: CompactTabStrip = tabStrip.rootView
+            root.position = position
+            tabStrip.rootView = root
+            container.positionTabStrip(tabStrip, at: position)
+        }
+        let overview = tabGroup?.isOverviewVisible ?? false
+        if tabStrip.isHidden != overview { tabStrip.isHidden = overview }
+        guard position == .top, styleMask.contains(.titled), let titlebarView else { return }
         if tabStrip.superview !== titlebarView {
             tabStrip.removeFromSuperview()
+            tabStrip.translatesAutoresizingMaskIntoConstraints = false
             titlebarView.addSubview(tabStrip)
             let leading = tabStrip.leadingAnchor.constraint(equalTo: titlebarView.leadingAnchor)
             stripLeading = leading
@@ -232,8 +247,6 @@ final class CompactTabsTerminalWindow: TransparentTitlebarTerminalWindow {
             .max() ?? 0
         let leading = trafficLightsRight + 12
         if let stripLeading, stripLeading.constant != leading { stripLeading.constant = leading }
-        let hidden = tabGroup?.isOverviewVisible ?? false
-        if tabStrip.isHidden != hidden { tabStrip.isHidden = hidden }
     }
 
     private func installContentOverlays() {
@@ -297,6 +310,7 @@ final class CompactTabsTerminalWindow: TransparentTitlebarTerminalWindow {
 
     private func refreshTabs(activating: Bool = false) {
         guard activating || (isVisible && !isMiniaturized && (tabGroup?.selectedWindow ?? self) === self) else { return }
+        installTabStrip()
         let windows = tabGroup?.windows ?? [self]
         let entries = windows.map { window in
             let controller = window.windowController as? TerminalController
@@ -380,6 +394,7 @@ private final class CompactTitlebarDivider: NSView {
 private final class CompactTabHostingView: NonDraggableHostingView<CompactTabStrip> {
     func containsControl(at point: NSPoint) -> Bool {
         guard bounds.contains(point) else { return false }
+        if rootView.position != .top { return true }
         let available = CompactTabStrip.availableTabWidth(in: bounds.width)
         let occupied = CompactTabStrip.occupiedTabWidth(available, count: rootView.model.entries.count)
         return point.x < occupied || point.x >= bounds.width - CompactTabStrip.controlsWidth
@@ -425,10 +440,12 @@ private struct CompactTabStrip: View {
     static let buttonSpacing: CGFloat = 4
     static let controlsWidth = buttonWidth * 2 + buttonSpacing
 
+    @AppStorage("settings.material") private var material = InterfaceMaterial.classic
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hoveredTabID: Int?
     @ObservedObject var model: CompactTabStripModel
+    var position: TabBarPosition
     let select: (Int) -> Void
     let add: () -> Void
     let showPalette: () -> Void
@@ -467,6 +484,57 @@ private struct CompactTabStrip: View {
     }
 
     var body: some View {
+        Group {
+            if position.isVertical {
+                GeometryReader { geometry in
+                    verticalStrip.frame(width: geometry.size.width, height: geometry.size.height)
+                }
+            } else {
+                horizontalStrip.padding(position == .bottom ? 4 : 0)
+            }
+        }
+        .accessibilityIdentifier("CompactTabStrip")
+        .background {
+            if material == .glass {
+                Rectangle().fill(.regularMaterial)
+            } else if position != .top {
+                Color(nsColor: .controlBackgroundColor)
+            }
+        }
+    }
+
+    private var verticalStrip: some View {
+        VStack(spacing: 4) {
+            ScrollViewReader { scroll in
+                ScrollView {
+                    LazyVStack(spacing: 3) {
+                        ForEach(model.entries) { entry in
+                            tab(entry)
+                                .background {
+                                    if entry.selected { Capsule().fill(selectedFill).padding(.horizontal, 1) }
+                                }
+                                .id(entry.id)
+                        }
+                    }
+                }
+                .frame(maxHeight: .infinity)
+                .onAppear { if let selectedID { scroll.scrollTo(selectedID) } }
+                .onChange(of: selectedID) { next in
+                    if let next { scroll.scrollTo(next) }
+                }
+            }
+
+            Divider()
+            HStack {
+                titlebarButton("Command Palette", symbol: "command", action: showPalette)
+                Spacer()
+                titlebarButton("New Tab", symbol: "plus", action: add)
+            }
+        }
+        .padding(6)
+    }
+
+    private var horizontalStrip: some View {
         GeometryReader { geometry in
             let available = Self.availableTabWidth(in: geometry.size.width)
             let width = Self.tabWidth(available, count: model.entries.count)
@@ -515,7 +583,6 @@ private struct CompactTabStrip: View {
                 }
             }
         }
-        .accessibilityIdentifier("CompactTabStrip")
         .frame(height: Self.height)
     }
 
