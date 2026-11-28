@@ -1,14 +1,33 @@
+.DEFAULT_GOAL := build
+
+FLAVOR ?= release
+export FLAVOR VERSION
+
 init:
 	@echo You probably want to run "zig build" instead.
 .PHONY: init
 
-# Build an optimized Apple Silicon app at zig-out/Ttyrex.app.
-release:
+# Build an Apple Silicon app at zig-out/Ttyrex.app.
+build:
 	@test "$$(uname -s)" = Darwin && test "$$(uname -m)" = arm64 || \
-		{ echo "release requires an arm64 macOS host" >&2; exit 1; }
-	zig build -Doptimize=ReleaseFast -Dtarget=aarch64-macos \
-		-Dxcframework-target=native -Demit-macos-app=true
-.PHONY: release
+		{ echo "The app build requires an Apple Silicon Mac." >&2; exit 1; }
+	@set -eu; \
+		case "$$FLAVOR" in \
+			release) optimize=ReleaseFast ;; \
+			debug) optimize=Debug ;; \
+			*) echo "FLAVOR must be release or debug." >&2; exit 1 ;; \
+		esac; \
+		version=$$VERSION; \
+		if test -z "$$version"; then \
+			version=$$(git tag --points-at HEAD --sort=-version:refname | \
+				sed -nE 's/^v((0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*))$$/\1/p' | head -n 1); \
+		fi; \
+		set --; \
+		if test -n "$$version"; then set -- "-Dversion-string=$$version"; fi; \
+		if test -f zig-out/.release-build; then unlink zig-out/.release-build; fi; \
+		zig build -Doptimize="$$optimize" -Dtarget=aarch64-macos \
+			-Dxcframework-target=native -Demit-macos-app=true "$$@"
+.PHONY: build
 
 # glad updates the GLAD loader. To use this, place the generated glad.zip
 # in this directory next to the Makefile, remove vendor/glad and run this target.
