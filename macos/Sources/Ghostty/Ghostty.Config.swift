@@ -37,8 +37,8 @@ extension Ghostty {
             self.config = config
         }
 
-        convenience init(at path: String? = nil, finalize: Bool = true) {
-            self.init(config: Self.loadConfig(at: path, finalize: finalize))
+        convenience init(at path: String? = nil, finalize: Bool = true, settings: [String: String]? = nil) {
+            self.init(config: Self.loadConfig(at: path, finalize: finalize, settings: settings))
         }
 
         convenience init(clone config: ghostty_config_t) {
@@ -57,18 +57,36 @@ extension Ghostty {
         /// - Parameters:
         ///   - path: An optional preferred config file path. Pass `nil` to load the default configuration files.
         ///   - finalize: Whether to finalize the configuration to populate default values.
-        static func loadConfig(at path: String?, finalize: Bool) -> ghostty_config_t? {
+        static func loadConfig(
+            at path: String?,
+            finalize: Bool,
+            settings: [String: String]? = nil
+        ) -> ghostty_config_t? {
             // Initialize the global configuration.
             guard let cfg = ghostty_config_new() else {
                 logger.critical("ghostty_config_new failed")
                 return nil
             }
 
-            // Load our configuration from files, CLI args, and then any referenced files.
+            let overrides = path == nil ? settings ?? SettingsOverrides.saved : [:]
+
+            func loadSettings(_ overrides: [String: String]) -> Bool {
+                guard !overrides.isEmpty else { return true }
+                let source = SettingsOverrides.source(overrides)
+                return source.withCString {
+                    ghostty_config_load_settings(cfg, $0, source.utf8.count, SettingsOverrides.configLocation.path)
+                }
+            }
+
             if let path {
                 ghostty_config_load_file(cfg, path)
             } else {
                 ghostty_config_load_default_files(cfg)
+                // The include list has to be available before resolving the includes.
+                if let includes = overrides["config-file"], !loadSettings(["config-file": includes]) {
+                    ghostty_config_free(cfg)
+                    return nil
+                }
             }
 
             // We only load CLI args when not running in Xcode because in Xcode we
@@ -78,6 +96,10 @@ extension Ghostty {
             }
 
             ghostty_config_load_recursive_files(cfg)
+            guard loadSettings(overrides.filter { $0.key != "config-file" }) else {
+                ghostty_config_free(cfg)
+                return nil
+            }
 
             // TODO: we'd probably do some config loading here... for now we'd
             // have to do this synchronously. When we support config updating we can do
@@ -252,6 +274,15 @@ extension Ghostty {
             guard let ptr = v else { return defaultValue }
             let str = String(cString: ptr)
             return WindowDecoration(rawValue: str)?.enabled() ?? defaultValue
+        }
+
+        var tabBarPosition: TabBarPosition {
+            guard let config else { return .top }
+            let key = "macos-tab-bar-position"
+            var value: UnsafePointer<CChar>?
+            guard ghostty_config_get(config, &value, key, UInt(key.utf8.count)),
+                  let value else { return .top }
+            return TabBarPosition(rawValue: String(cString: value)) ?? .top
         }
 
         var windowTheme: String? {

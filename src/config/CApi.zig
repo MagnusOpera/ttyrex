@@ -141,6 +141,76 @@ export fn ghostty_config_open_path() String {
     return .fromSlice(path);
 }
 
+/// Load settings using the same syntax and path expansion as a config file.
+export fn ghostty_config_load_settings(
+    self: *Config,
+    data: [*]const u8,
+    len: usize,
+    path: [*:0]const u8,
+) bool {
+    self.loadSettings(global.alloc(), data[0..len], std.mem.span(path)) catch |err| {
+        log.err("error loading settings err={}", .{err});
+        return false;
+    };
+    return true;
+}
+
+/// Describe every public key using the parser's field types and current values.
+/// The caller owns the returned JSON string.
+export fn ghostty_config_settings(self: *const Config) String {
+    return settingsJSON(self, global.alloc()) catch |err| {
+        log.err("error describing configuration err={}", .{err});
+        return .empty;
+    };
+}
+
+fn settingsJSON(self: *const Config, alloc: std.mem.Allocator) !String {
+    @setEvalBranchQuota(100_000);
+    const formatter = @import("formatter.zig");
+    const help = @import("help_strings").Config;
+    var output: std.Io.Writer.Allocating = .init(alloc);
+    defer output.deinit();
+    var json: std.json.Stringify = .{ .writer = &output.writer };
+    var value: std.Io.Writer.Allocating = .init(alloc);
+    defer value.deinit();
+
+    try json.beginArray();
+    inline for (@typeInfo(Key).@"enum".field_names) |key| {
+        const Field = @FieldType(Config, key);
+        const field_info = @typeInfo(Field);
+        const Type = if (field_info == .optional) field_info.optional.child else Field;
+        const info = @typeInfo(Type);
+        const kind = switch (info) {
+            .bool => "boolean",
+            .int => "integer",
+            .float => "decimal",
+            .@"enum" => "choice",
+            else => if (Type == []const u8 or Type == [:0]const u8) "text" else "syntax",
+        };
+
+        value.writer.end = 0;
+        try formatter.formatEntry(Field, key, @field(self, key), &value.writer);
+        try json.beginObject();
+        try json.objectField("key");
+        try json.write(key);
+        try json.objectField("kind");
+        try json.write(kind);
+        try json.objectField("choices");
+        try json.beginArray();
+        if (info == .@"enum") {
+            inline for (info.@"enum".field_names) |name| try json.write(name);
+        }
+        try json.endArray();
+        try json.objectField("help");
+        try json.write(if (@hasDecl(help, key)) @field(help, key) else "");
+        try json.objectField("formatted");
+        try json.write(value.written());
+        try json.endObject();
+    }
+    try json.endArray();
+    return .fromSlice(try output.toOwnedSlice());
+}
+
 /// Sync with ghostty_diagnostic_s
 const Diagnostic = extern struct {
     message: [*:0]const u8 = "",

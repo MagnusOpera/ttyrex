@@ -3291,6 +3291,11 @@ else
 /// Changing this option at runtime only applies to new windows.
 @"macos-titlebar-style": MacTitlebarStyle = if (builtin.target.os.tag == .macos) .@"compact-tabs" else .transparent,
 
+/// Where the compact tab strip appears on macOS. The accepted values are
+/// `top`, `left`, `right`, and `bottom`. Other titlebar styles use native
+/// macOS tab placement.
+@"macos-tab-bar-position": enum { top, left, right, bottom } = .top,
+
 /// Whether the proxy icon in the macOS titlebar is visible. The proxy icon
 /// is the icon that represents the folder of the current working directory.
 /// You can see this very clearly in the macOS built-in Terminal.app
@@ -3964,6 +3969,26 @@ fn loadFsFile(self: *Config, alloc: Allocator, file: *std.Io.File, path: []const
     try self.loadReader(alloc, reader, path);
 }
 
+/// Apply desktop settings while keeping the command from `-e` last in replay.
+pub fn loadSettings(self: *Config, alloc: Allocator, data: []const u8, path: []const u8) !void {
+    var suffix: std.ArrayList(Replay.Step) = .empty;
+    defer suffix.deinit(alloc);
+    const initial_command = self.@"initial-command";
+    for (self._replay_steps.items, 0..) |step, i| {
+        if (step != .@"-e") continue;
+        try suffix.appendSlice(alloc, self._replay_steps.items[i..]);
+        self._replay_steps.shrinkRetainingCapacity(i);
+        break;
+    }
+
+    var reader: std.Io.Reader = .fixed(data);
+    try self.loadReader(alloc, &reader, path);
+    if (suffix.items.len > 0) {
+        self.@"initial-command" = initial_command;
+        try self._replay_steps.appendSlice(self.arenaAlloc(), suffix.items);
+    }
+}
+
 /// Load config from the given Reader.
 fn loadReader(self: *Config, alloc: Allocator, reader: *std.Io.Reader, path: []const u8) !void {
     bom: {
@@ -3981,6 +4006,30 @@ fn loadReader(self: *Config, alloc: Allocator, reader: *std.Io.Reader, path: []c
     try self.expandPaths(std.fs.path.dirname(path).?);
 }
 
+test "settings override values before the initial command in replay" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var cfg = try Config.default(alloc);
+    defer cfg.deinit();
+    var args = cli.args.sliceIterator(&.{ "--font-size=17", "-e", "/bin/sh" });
+    try cfg.loadIter(alloc, &args);
+
+    try cfg.loadSettings(
+        alloc,
+        "font-size = \"20\"\ninitial-command = false\n",
+        "/home/ghostty/.config/ghostty/Settings",
+    );
+    try testing.expectEqual(@as(f32, 20), cfg.@"font-size");
+    try testing.expectEqualStrings("/bin/sh", cfg.@"initial-command".?.direct[0]);
+
+    var replayed = try cfg.cloneEmpty(alloc);
+    defer replayed.deinit();
+    var replay = Replay.iterator(cfg._replay_steps.items, &replayed);
+    try replayed.loadIter(alloc, &replay);
+    try testing.expectEqual(@as(f32, 20), replayed.@"font-size");
+    try testing.expectEqualStrings("/bin/sh", replayed.@"initial-command".?.direct[0]);
+}
+
 test "handle bom in config files" {
     const testing = std.testing;
     const alloc = testing.allocator;
@@ -3995,7 +4044,6 @@ test "handle bom in config files" {
             &reader,
             "/home/ghostty/.config/ghostty/config.ghostty",
         );
-        try cfg.finalize();
 
         try testing.expect(cfg._diagnostics.empty());
         try testing.expectEqual(
@@ -4014,7 +4062,6 @@ test "handle bom in config files" {
             &reader,
             "/home/ghostty/.config/ghostty/config.ghostty",
         );
-        try cfg.finalize();
 
         try testing.expect(cfg._diagnostics.empty());
         try testing.expectEqual(
@@ -9715,17 +9762,24 @@ pub const Theme = struct {
         self: Theme,
         formatter: anytype,
     ) !void {
-        var buf: [4096]u8 = undefined;
-        if (std.mem.eql(u8, self.light, self.dark)) {
+        if (std.mem.eql(u8, self.light, self.dark) and
+            std.mem.indexOfAny(u8, self.light, ",=:") == null)
+        {
             try formatter.formatEntry([]const u8, self.light);
             return;
         }
 
-        const str = std.mem.print(&buf, "light:{s},dark:{s}", .{
-            self.light,
-            self.dark,
-        }) catch return error.OutOfMemory;
-        try formatter.formatEntry([]const u8, str);
+        var buf: [4096]u8 = undefined;
+        var writer: std.Io.Writer = .fixed(&buf);
+        for ([_][]const u8{ "light:", ",dark:" }, [_][]const u8{ self.light, self.dark }) |prefix, name| {
+            try writer.writeAll(prefix);
+            if (std.mem.indexOfAny(u8, name, ",\"") != null) {
+                try writer.print("\"{f}\"", .{std.zig.fmtString(name)});
+            } else {
+                try writer.writeAll(name);
+            }
+        }
+        try formatter.formatEntry([]const u8, writer.buffered());
     }
 
     test "parse Theme" {

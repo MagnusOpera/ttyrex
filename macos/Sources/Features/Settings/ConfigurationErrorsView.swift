@@ -58,6 +58,6 @@ struct ConfigurationErrorsView<ViewModel: ConfigurationErrorsViewModel>: View {
 
     private func reloadConfig() {
         guard let delegate = NSApplication.shared.delegate as? AppDelegate else { return }
-        delegate.reloadConfig(nil)
+        delegate.ghostty.reloadConfig()
     }
 }

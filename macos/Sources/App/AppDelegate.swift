@@ -17,7 +17,7 @@ class AppDelegate: NSObject,
         category: String(describing: AppDelegate.self)
     )
 
-    enum Appearance {
+    enum Appearance: String {
         case system
         case light
         case dark
@@ -36,7 +36,6 @@ class AppDelegate: NSObject,
     @IBOutlet private var menuServices: NSMenu?
     @IBOutlet private var menuCheckForUpdates: NSMenuItem?
     @IBOutlet private var menuOpenConfig: NSMenuItem?
-    @IBOutlet private var menuReloadConfig: NSMenuItem?
     @IBOutlet private var menuSecureInput: NSMenuItem?
     @IBOutlet private var menuQuit: NSMenuItem?
 
@@ -118,7 +117,11 @@ class AppDelegate: NSObject,
     private var derivedConfig: DerivedConfig = DerivedConfig()
 
     /// The application appearance selected for this session.
-    private(set) var appearanceOverride: Appearance?
+    private var sessionAppearance: Appearance?
+    var appearanceOverride: Appearance? {
+        sessionAppearance ?? Appearance(rawValue: UserDefaults.standard.string(forKey: "settings.appearance") ?? "")
+    }
+    private var settingsWindowController: NSWindowController?
 
     /// The ghostty global state. Only one per process.
     let ghostty: Ghostty.App
@@ -128,6 +131,10 @@ class AppDelegate: NSObject,
 
     /// Manages updates
     let updateController = UpdateController()
+    var supportsUpdateChecks: Bool {
+        Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") is String
+    }
+
     var updateViewModel: UpdateViewModel {
         updateController.viewModel
     }
@@ -208,7 +215,7 @@ class AppDelegate: NSObject,
         ghosttyConfigDidChange(config: ghostty.config)
 
         // Start our update checker.
-        if Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") is String {
+        if supportsUpdateChecks {
             updateController.startUpdater()
         }
 
@@ -870,7 +877,11 @@ class AppDelegate: NSObject,
     /// Temporarily override the configured application appearance for this session.
     /// A nil appearance restores the configured appearance.
     func setAppearance(_ appearance: Appearance?) {
-        appearanceOverride = appearance
+        sessionAppearance = appearance
+        refreshSettingsAppearance()
+    }
+
+    func refreshSettingsAppearance() {
         syncAppearance(config: ghostty.config)
 
         NSApplication.shared.windows
@@ -953,12 +964,19 @@ class AppDelegate: NSObject,
 
     // MARK: - IB Actions
 
-    @IBAction func openConfig(_ sender: Any?) {
-        ghostty.openConfig()
-    }
-
-    @IBAction func reloadConfig(_ sender: Any?) {
-        ghostty.reloadConfig()
+    @IBAction func showSettings(_ sender: Any?) {
+        if settingsWindowController == nil {
+            let controller = NSHostingController(rootView: SettingsView(appDelegate: self, ghostty: ghostty))
+            let window = NSWindow(contentViewController: controller)
+            window.title = "Ttyrex Settings"
+            window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
+            window.tabbingMode = .disallowed
+            window.setContentSize(NSSize(width: 840, height: 620))
+            window.center()
+            settingsWindowController = NSWindowController(window: window)
+        }
+        settingsWindowController?.showWindow(sender)
+        settingsWindowController?.window?.makeKeyAndOrderFront(sender)
     }
 
     @IBAction func checkForUpdates(_ sender: Any?) {
@@ -1112,7 +1130,6 @@ extension AppDelegate {
         self.menuAbout?.setImageIfDesired(systemSymbolName: "info.circle")
         self.menuCheckForUpdates?.setImageIfDesired(systemSymbolName: "square.and.arrow.down")
         self.menuOpenConfig?.setImageIfDesired(systemSymbolName: "gear")
-        self.menuReloadConfig?.setImageIfDesired(systemSymbolName: "arrow.trianglehead.2.clockwise.rotate.90")
         self.menuSecureInput?.setImageIfDesired(systemSymbolName: "lock.display")
         self.menuNewWindow?.setImageIfDesired(systemSymbolName: "macwindow.badge.plus")
         self.menuNewTab?.setImageIfDesired(systemSymbolName: "macwindow")
@@ -1156,7 +1173,6 @@ extension AppDelegate {
 
         syncMenuShortcut(config, action: "check_for_updates", menuItem: self.menuCheckForUpdates)
         syncMenuShortcut(config, action: "open_config", menuItem: self.menuOpenConfig)
-        syncMenuShortcut(config, action: "reload_config", menuItem: self.menuReloadConfig)
         syncMenuShortcut(config, action: "quit", menuItem: self.menuQuit)
 
         syncMenuShortcut(config, action: "new_window", menuItem: self.menuNewWindow)
@@ -1281,7 +1297,7 @@ extension AppDelegate: NSMenuItemValidation {
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         switch item.action {
         case #selector(checkForUpdates(_:)):
-            return Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") is String
+            return supportsUpdateChecks
 
         case #selector(setAsDefaultTerminal(_:)):
             return NSWorkspace.shared.defaultTerminal != Bundle.main.bundleURL
