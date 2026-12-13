@@ -19,7 +19,7 @@ final class CompactTabsTerminalWindow: TransparentTitlebarTerminalWindow {
             .filter { !$0.isHiddenOrHasHiddenAncestor }
     }
 
-    override var supportsUpdateAccessory: Bool { false }
+    override var supportsPillAccessory: Bool { false }
 
     deinit {
         tabRefreshTimer?.invalidate()
