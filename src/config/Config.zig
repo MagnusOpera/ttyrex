@@ -9780,17 +9780,41 @@ pub const Theme = struct {
         self: Theme,
         formatter: anytype,
     ) !void {
-        var buf: [4096]u8 = undefined;
-        if (std.mem.eql(u8, self.light, self.dark)) {
+        if (std.mem.eql(u8, self.light, self.dark) and
+            std.mem.indexOfAny(u8, self.light, ",=:") == null)
+        {
             try formatter.formatEntry([]const u8, self.light);
             return;
         }
 
-        const str = std.mem.print(&buf, "light:{s},dark:{s}", .{
-            self.light,
-            self.dark,
-        }) catch return error.OutOfMemory;
-        try formatter.formatEntry([]const u8, str);
+        var buf: [4096]u8 = undefined;
+        var writer: std.Io.Writer = .fixed(&buf);
+        for ([_][]const u8{ "light:", ",dark:" }, [_][]const u8{ self.light, self.dark }) |prefix, name| {
+            try writer.writeAll(prefix);
+            if (std.mem.indexOfAny(u8, name, ",\"") != null) {
+                try writer.print("\"{f}\"", .{std.zig.fmtString(name)});
+            } else {
+                try writer.writeAll(name);
+            }
+        }
+        try formatter.formatEntry([]const u8, writer.buffered());
+    }
+
+    test "theme names with commas survive formatting" {
+        const testing = std.testing;
+        var arena = ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const theme: Theme = .{ .light = "Bay, Day", .dark = "Bay, Day" };
+        var buf: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer buf.deinit();
+        try theme.formatEntry(formatterpkg.entryFormatter("theme", &buf.writer));
+
+        const prefix = "theme = ";
+        try testing.expect(std.mem.startsWith(u8, buf.written(), prefix));
+        var parsed: Theme = undefined;
+        try parsed.parseCLI(arena.allocator(), std.mem.trimEnd(u8, buf.written()[prefix.len..], "\n"));
+        try testing.expectEqualStrings(theme.light, parsed.light);
+        try testing.expectEqualStrings(theme.dark, parsed.dark);
     }
 
     test "parse Theme" {
