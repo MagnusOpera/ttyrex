@@ -3,22 +3,6 @@ import Darwin
 import QuartzCore
 import SwiftUI
 
-enum TabBarPosition: String, CaseIterable, Identifiable {
-    case top, left, right, bottom
-
-    var id: Self { self }
-    var isVertical: Bool { self == .left || self == .right }
-
-    var label: String {
-        switch self {
-        case .top: "Above"
-        case .left: "Left"
-        case .right: "Right"
-        case .bottom: "Below"
-        }
-    }
-}
-
 /// A compact titlebar backed by the same window groups as native tabs.
 final class CompactTabsTerminalWindow: TransparentTitlebarTerminalWindow {
     private let tabs = CompactTabStripModel()
@@ -456,6 +440,7 @@ private struct CompactTabStrip: View {
     static let buttonSpacing: CGFloat = 4
     static let controlsWidth = buttonWidth * 2 + buttonSpacing
 
+    @AppStorage("settings.material") private var material = InterfaceMaterial.classic
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hoveredTabID: Int?
@@ -510,7 +495,9 @@ private struct CompactTabStrip: View {
         }
         .accessibilityIdentifier("CompactTabStrip")
         .background {
-            if position != .top {
+            if material == .glass {
+                Rectangle().fill(.regularMaterial)
+            } else if position != .top {
                 Color(nsColor: .controlBackgroundColor)
             }
         }
