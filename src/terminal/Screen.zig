@@ -2443,8 +2443,8 @@ fn promptRedrawStart(
 
 /// Clear the prompt that starts at `start`, as returned by
 /// promptRedrawStart, so the shell can redraw it. With `.last`, this
-/// clears only the row of `start`. With `.true`, it clears that row and
-/// every row below it.
+/// clears the row of `start` and its continuations within the same prompt line.
+/// With `.true`, it clears that row and every row below it.
 fn clearPromptForRedraw(
     self: *Screen,
     start: Pin,
@@ -2457,14 +2457,9 @@ fn clearPromptForRedraw(
     while (it.next()) |pin| {
         const page = pin.node.page();
         const row = pin.rowAndCell().row;
+        if (redraw == .last and !pin.eql(start) and (!row.wrap_continuation or row.semantic_prompt == .none)) break;
         const cells = page.getCells(row);
         self.clearCells(page, row, cells);
-
-        switch (redraw) {
-            .false => unreachable,
-            .last => break,
-            .true => {},
-        }
     }
 }
 

@@ -19051,6 +19051,29 @@ test "Terminal: resizing preserves a Bash prompt during redraw" {
     }
 }
 
+test "Terminal: row editing clears a wrapped prompt below the cursor" {
+    const alloc = testing.allocator;
+    for ([_]size.CellCountInt{ 12, 80 }) |new_cols| {
+        var t = try init(testing.io, alloc, .{
+            .cols = 12,
+            .rows = 10,
+        });
+        defer t.deinit(alloc);
+        var stream = t.vtStream();
+        defer stream.deinit();
+
+        // Move the shell's input cursor above the old wrapped suffix.
+        stream.nextSlice("build done\r\n\x1b]133;A;redraw=last\x07" ++
+            "host:~/src/matis-next (main) >\x1b]133;B\x07\x1b[2;1H");
+        try t.resize(alloc, .{ .cols = new_cols, .rows = 8 });
+        stream.nextSlice("\r\x1b[K\x1b]133;P;k=i\x07host >\x1b]133;B\x07");
+
+        const contents = try t.screens.active.dumpStringAllocUnwrapped(alloc, .{ .screen = .{} });
+        defer alloc.free(contents);
+        try testing.expectEqualStrings("build done\nhost >", contents);
+    }
+}
+
 test "Terminal: resize prompt redraw keeps the previous prompt when reflow joins rows" {
     const alloc = testing.allocator;
     const io_impl = testing.io;
