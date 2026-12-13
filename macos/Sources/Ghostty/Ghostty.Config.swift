@@ -254,6 +254,15 @@ extension Ghostty {
             return WindowDecoration(rawValue: str)?.enabled() ?? defaultValue
         }
 
+        var tabBarPosition: TabBarPosition {
+            guard let config else { return .top }
+            let key = "macos-tab-bar-position"
+            var value: UnsafePointer<CChar>?
+            guard ghostty_config_get(config, &value, key, UInt(key.utf8.count)),
+                  let value else { return .top }
+            return TabBarPosition(rawValue: String(cString: value)) ?? .top
+        }
+
         var windowTheme: String? {
             guard let config = self.config else { return nil }
             var v: UnsafePointer<Int8>?

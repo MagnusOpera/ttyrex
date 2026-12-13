@@ -3311,6 +3311,11 @@ else
 /// Changing this option at runtime only applies to new windows.
 @"macos-titlebar-style": MacTitlebarStyle = if (builtin.target.os.tag == .macos) .@"compact-tabs" else .transparent,
 
+/// Where the compact tab strip appears on macOS. The accepted values are
+/// `top`, `left`, `right`, and `bottom`. Other titlebar styles use native
+/// macOS tab placement.
+@"macos-tab-bar-position": enum { top, left, right, bottom } = .top,
+
 /// Whether the proxy icon in the macOS titlebar is visible. The proxy icon
 /// is the icon that represents the folder of the current working directory.
 /// You can see this very clearly in the macOS built-in Terminal.app
