@@ -2456,7 +2456,8 @@ fn printWrap(self: *Terminal) !void {
     // We only mark that we soft-wrapped if we're at the edge of our
     // full screen. We don't mark the row as wrapped if we're in the
     // middle due to a right margin.
-    const cursor: *Screen.Cursor = &self.screens.active.cursor;
+    const screen = self.screens.active;
+    const cursor: *Screen.Cursor = &screen.cursor;
     const mark_wrap = cursor.x == self.cols - 1;
     if (mark_wrap) cursor.page_row.wrap = true;
 
@@ -2468,7 +2469,7 @@ fn printWrap(self: *Terminal) !void {
 
     // Move to the next line
     try self.index();
-    self.screens.active.cursorHorizontalAbsolute(self.scrolling_region.left);
+    screen.cursorHorizontalAbsolute(self.scrolling_region.left);
 
     // Our pointer should never move
     assert(cursor == &self.screens.active.cursor);
@@ -2478,7 +2479,10 @@ fn printWrap(self: *Terminal) !void {
     cursor.semantic_content_clear_eol = old_semantic_clear;
     switch (old_semantic) {
         .output, .input => {},
-        .prompt => cursor.page_row.semantic_prompt = .prompt_continuation,
+        .prompt => {
+            cursor.page_row.semantic_prompt = .prompt_continuation;
+            cursor.page_row.prompt_redraw_continuation = false;
+        },
     }
 
     if (mark_wrap) {
@@ -2793,10 +2797,11 @@ pub fn semanticPrompt(
         .fresh_line => try self.semanticPromptFreshLine(),
 
         .fresh_line_new_prompt => {
+            const screen: *Screen = self.screens.active;
+            screen.clearPromptRedrawRows();
+
             // "First do a fresh-line."
             try self.semanticPromptFreshLine();
-
-            const screen: *Screen = self.screens.active;
 
             // A new prompt starts its own line, so it ends any wrap onto
             // this row. P doesn't: shells send it at column 0 to repaint
@@ -2865,6 +2870,7 @@ pub fn semanticPrompt(
             // right-side prompts (k=r), or prompts for continuation lines (k=c or k=s).
             const kind = cmd.readOption(.prompt_kind) orelse .initial;
             const screen = self.screens.active;
+            if (kind == .initial) screen.resumePromptRedraw();
             screen.cursorSetSemanticContent(.{ .prompt = kind });
             screen.cursor.painting_prompt = kind == .initial;
         },
@@ -2901,6 +2907,7 @@ pub fn semanticPrompt(
                 self.screens.active.cursor.x == 0)
             {
                 self.screens.active.cursor.page_row.semantic_prompt = .none;
+                self.screens.active.cursor.page_row.prompt_redraw_continuation = false;
             }
         },
 
@@ -3056,6 +3063,7 @@ pub fn index(self: *Terminal) !void {
             // type later and outputs something. We handle that in the
             // semanticPrompt function.
             screen.cursor.page_row.semantic_prompt = .prompt_continuation;
+            screen.cursor.page_row.prompt_redraw_continuation = screen.cursor.semantic_content == .prompt;
         }
     } else {
         // This should never be set in the output mode.
@@ -4531,6 +4539,7 @@ pub fn eraseDisplay(
 
     switch (mode) {
         .scroll_complete => {
+            self.screens.active.clearPromptRedrawRows();
             self.screens.active.scrollClear() catch |err| {
                 log.warn("scroll clear failed, doing a normal clear err={}", .{err});
                 self.eraseDisplay(.complete, protected_req);
@@ -4607,6 +4616,7 @@ pub fn eraseDisplay(
                 null,
                 protected,
             );
+            if (!protected) self.screens.active.extendPromptRedrawAfterClear();
 
             // Unsets pending wrap state
             self.screens.active.cursor.pending_wrap = false;
@@ -19010,6 +19020,72 @@ test "Terminal: resize prompt redraw clears prompts that reflow splits or joins"
         try testing.expectEqual(case.x, t.screens.active.cursor.x);
         try testing.expectEqual(case.y, t.screens.active.cursor.y);
     }
+}
+
+test "Terminal: rapid resizing does not leave Bash prompt fragments" {
+    const alloc = testing.allocator;
+    var t = try init(testing.io, alloc, .{ .cols = 40, .rows = 2 });
+    defer t.deinit(alloc);
+    var stream = t.vtStream();
+    defer stream.deinit();
+
+    const new_prompt = "\x1b]133;A;redraw=last\x07";
+    const prompt_begin = "\x1b]133;P;k=i\x07";
+    const prompt_end = "\x1b]133;B\x07";
+    const prompt_prefix = " PROMPT-unique ~/src/project/";
+    const prompt_suffix = "path/very-long-prompt >";
+    const prompt = prompt_prefix ++ prompt_suffix;
+    const draw = prompt_begin ++ prompt ++ prompt_end;
+
+    stream.nextSlice("BUILD-DONE\r\n" ++ new_prompt ++ draw);
+    try t.resize(alloc, .{ .cols = 24, .rows = 2 });
+
+    // At very small sizes Readline may clear the screen and print a hard
+    // newline inside the same marked prompt.
+    stream.nextSlice("\r\x1b[K\r\x1b[H\x1b[2J" ++
+        prompt_begin ++ prompt_prefix ++ "\r\n\r" ++ prompt_suffix ++ prompt_end);
+    try t.resize(alloc, .{ .cols = 150, .rows = 40 });
+    stream.nextSlice("\r\x1b[K\r" ++ draw);
+
+    {
+        const contents = try t.screens.active.dumpStringAllocUnwrapped(alloc, .{ .screen = .{} });
+        defer alloc.free(contents);
+        try testing.expectEqualStrings("BUILD-DONE\n" ++ prompt, contents);
+    }
+
+    // An empty command advances to a new prompt.
+    stream.nextSlice("\r\n\x1b]133;D;0\x07" ++ new_prompt ++ draw);
+    const contents = try t.screens.active.dumpStringAllocUnwrapped(alloc, .{ .screen = .{} });
+    defer alloc.free(contents);
+    try testing.expectEqualStrings("BUILD-DONE\n" ++ prompt ++ "\n" ++ prompt, contents);
+}
+
+test "Terminal: a Bash resize redraw removes leftover blank rows from history" {
+    const alloc = testing.allocator;
+    var t = try init(testing.io, alloc, .{ .cols = 40, .rows = 2 });
+    defer t.deinit(alloc);
+    var stream = t.vtStream();
+    defer stream.deinit();
+
+    const prompt_begin = "\x1b]133;P;k=i\x07";
+    const prompt_end = "\x1b]133;B\x07";
+    const prompt = " PROMPT-unique ~/src/project/path/very-long-prompt >";
+    stream.nextSlice("BUILD-DONE\r\n\r\n\x1b]133;A;redraw=last\x07" ++
+        prompt_begin ++ prompt ++ prompt_end);
+    try t.resize(alloc, .{ .cols = 3, .rows = 35 });
+    stream.nextSlice("\r\x1b[K\r\x1b[A\x1b[K\r" ++
+        prompt_begin ++ prompt[0..3] ++ "\r\n\r" ++ prompt[3..] ++ prompt_end);
+
+    try t.resize(alloc, .{ .cols = 2, .rows = 15 });
+    stream.nextSlice("\r\x1b[K\r\x1b[H\x1b[2J" ++
+        prompt_begin ++ prompt[0..2] ++ "\r\n\r" ++ prompt[2..] ++ prompt_end);
+    try t.resize(alloc, .{ .cols = 150, .rows = 40 });
+    stream.nextSlice("\r\x1b[K\r" ++ prompt_begin ++ prompt ++ prompt_end);
+
+    // Keep the blank line emitted by the command, before the prompt.
+    const contents = try t.screens.active.dumpStringAllocUnwrapped(alloc, .{ .screen = .{} });
+    defer alloc.free(contents);
+    try testing.expectEqualStrings("BUILD-DONE\n\n" ++ prompt, contents);
 }
 
 test "Terminal: resizing preserves a Bash prompt during redraw" {

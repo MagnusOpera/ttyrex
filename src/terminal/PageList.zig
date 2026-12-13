@@ -1308,9 +1308,8 @@ pub const Resize = struct {
         extent: Extent,
 
         pub const Extent = enum {
-            /// The row of `start` and the rows below it that its line
-            /// wraps onto.
-            line,
+            /// The marked prompt line, including wraps and implicit continuations.
+            prompt_line,
 
             /// The row of `start` and every row below it.
             to_bottom,
@@ -1559,10 +1558,8 @@ fn resizeCols(
         var blanking = false;
 
         while (it.next()) |row| {
-            // A wrap flag can be left over from older output, so a line
-            // also ends at a row without a prompt mark.
-            if (blanking and opts.blank.?.extent == .line and
-                row.rowAndCell().row.semantic_prompt == .none) blanking = false;
+            if (blanking and opts.blank.?.extent == .prompt_line and
+                !row.rowAndCell().row.continuesPromptLine()) blanking = false;
 
             if (blank_start) |p| {
                 if (p.node == row.node and p.y == row.y) {
@@ -1573,10 +1570,6 @@ fn resizeCols(
 
             if (blanking) {
                 try reflow_cursor.reflowBlankRow(self, row);
-                switch (opts.blank.?.extent) {
-                    .line => blanking = row.rowAndCell().row.wrap,
-                    .to_bottom => {},
-                }
             } else try reflow_cursor.reflowRow(
                 self,
                 row,
@@ -3062,6 +3055,7 @@ const ReflowCursor = struct {
 
     fn copyRowMetadata(self: *ReflowCursor, other: *const Row) void {
         self.page_row.semantic_prompt = other.semantic_prompt;
+        self.page_row.prompt_redraw_continuation = other.prompt_redraw_continuation;
     }
 };
 
@@ -4058,6 +4052,78 @@ pub const SplitError = error{
     // Page can't be split further because it is already a single row.
     OutOfSpace,
 };
+
+fn insertBlankAfter(self: *PageList, p: Pin) SplitError!void {
+    const node = p.node;
+    const at = p.y + 1;
+    if (node.rows() < node.capacity().rows) {
+        const page = node.page();
+        page.size.rows += 1;
+        if (at < node.rows() - 1) {
+            const rows = page.rows.ptr(page.memory);
+            fastmem.rotateOnceR(Row, rows[at..node.rows()]);
+            self.invalidateNodeLayout(node);
+            for (self.tracked_pins.keys()) |tracked| {
+                if (tracked.node == node and tracked.y >= at) tracked.y += 1;
+            }
+        }
+        page.dirty = true;
+    } else if (at < node.rows()) {
+        // Split below p so its node and row stay valid. The split leaves
+        // capacity for the new row at the end of the original page.
+        try self.split(.{ .node = node, .y = at });
+        const page = node.page();
+        page.size.rows += 1;
+        page.dirty = true;
+    } else {
+        const added = try self.createPage(.{ .cap = initialCapacity(self.cols) });
+        added.page().size.rows = 1;
+        self.pages.insertAfter(node, added);
+    }
+    self.total_rows += 1;
+    self.page_compression.markActivity();
+}
+
+/// Remove the following row. Pins on that row are remapped to its predecessor.
+pub fn removeRowAfter(self: *PageList, start: Pin) SplitError!void {
+    // Keep enough backing rows for the viewport. Allocate before modifying
+    // the erased row so an allocation failure leaves its contents intact.
+    if (self.total_rows == self.rows) {
+        try self.insertBlankAfter(self.getBottomRight(.active).?);
+    }
+
+    const p = start.down(1).?;
+    for (self.tracked_pins.keys()) |tracked| {
+        if (tracked.node != p.node) continue;
+        if (tracked.y == p.y) {
+            const x = tracked.x;
+            const garbage = tracked.garbage;
+            tracked.* = start;
+            tracked.x = x;
+            tracked.garbage = garbage or tracked != self.viewport_pin;
+        } else if (tracked.y > p.y) {
+            tracked.y -= 1;
+        }
+    }
+
+    if (p.node.rows() == 1) {
+        self.pages.remove(p.node);
+        self.destroyNode(p.node);
+    } else {
+        const page = p.node.page();
+        const rows = page.rows.ptr(page.memory);
+        page.resetRow(&rows[p.y]);
+        fastmem.rotateOnce(Row, rows[p.y..p.node.rows()]);
+        page.size.rows -= 1;
+        page.dirty = true;
+        self.invalidateNodeLayout(p.node);
+    }
+    self.total_rows -= 1;
+    self.viewport_pin_row_offset = null;
+    self.page_compression.markActivity();
+    self.fixupViewport(0);
+    self.assertIntegrity();
+}
 
 /// Split the given node in the PageList at the given pin.
 ///

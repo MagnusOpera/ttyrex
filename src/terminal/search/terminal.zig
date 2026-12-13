@@ -273,17 +273,21 @@ pub const TerminalSearch = struct {
             // Remove screens we have that no longer exist or changed.
             var it = self.screens.iterator();
             while (it.next()) |entry| {
-                const remove = !self.screenIsValid(
+                const valid = self.screenIsValid(
                     &t.screens,
                     entry.key,
                     entry.value,
                 );
 
-                if (remove) {
+                if (valid) {
+                    if (entry.value.scrollback_revision == entry.value.screen.scrollback_revision) continue;
+                    entry.value.deinit();
+                    if (entry.key == self.active_key) self.viewport.reset();
+                } else {
                     entry.value.deinitScreenInvalid();
-                    _ = self.screens.remove(entry.key);
-                    _ = self.screen_generations.remove(entry.key);
                 }
+                _ = self.screens.remove(entry.key);
+                _ = self.screen_generations.remove(entry.key);
             }
         }
         {
