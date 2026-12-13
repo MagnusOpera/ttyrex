@@ -27,6 +27,9 @@ Each commit ID refers to the change on this branch.
 - Rapidly narrowing and widening a window no longer leaves prompt fragments
   or extra blank rows in scrollback. Blank lines printed by the command are
   preserved. (`2c7e3bb0f`)
+- Resizing during a Terrabuild progress update no longer joins repeated task
+  fragments into a single long line. Wrapped tasks keep their position even
+  when a resize interrupts a label. (`6aab90d21`)
 
 ### macOS interface and defaults
 
