@@ -637,6 +637,7 @@ pub const Handler = struct {
         comptime action: Action.Tag,
         value: Action.Value(action),
     ) void {
+        if (self.terminal.progressRedraw(action, value)) return;
         self.vtFallible(action, value) catch |err| self.vtFailed(action, err);
     }
 

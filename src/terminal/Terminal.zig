@@ -86,6 +86,8 @@ modes: modespkg.ModeState = .{},
 /// Terminal-level cursor state.
 cursor: Cursor = .{},
 
+progress_redraw: ProgressRedraw = .{},
+
 /// The checksum variant DECRQCRA computes after RIS or DECSTR. The current
 /// variant is in `flags.xt_checksum`.
 default_xt_checksum: xt_checksum.Flags = .{},
@@ -623,6 +625,11 @@ pub fn printSlice(self: *Terminal, cps: []const u32) !void {
 /// path doesn't classify it again. Any other byte is illegal, and is
 /// caught in safe builds.
 pub fn printSliceAscii(self: *Terminal, bytes: []const u8) !void {
+    // The ASCII fast path bypasses the normal VT action dispatcher.
+    switch (self.progress_redraw.phase) {
+        .idle, .writing => {},
+        else => self.progress_redraw = .{},
+    }
     return self.printSliceOf(u8, bytes);
 }
 
@@ -2549,6 +2556,127 @@ pub fn linefeed(self: *Terminal) !void {
 /// Backspace moves the cursor back a column (but not less than 0).
 pub fn backspace(self: *Terminal) void {
     self.cursorLeft(1);
+}
+
+/// Some progress displays restore a saved blank row, then repaint the
+/// preceding lines from bottom to top in a synchronized frame. Each item
+/// counts as one line even if a resize has wrapped it over several rows.
+/// Recognize that sequence before adjusting any cursor movement. Normal
+/// CUU, EL and CUD still address physical rows.
+const ProgressRedraw = struct {
+    phase: enum { idle, restored, started, home, up, writing } = .idle,
+    lines: usize = 0,
+    wrapped: bool = false,
+};
+
+/// Watch both VT handlers for a saved-anchor progress frame. Only consume
+/// the erase and matching return movement of a recognized redraw.
+pub inline fn progressRedraw(
+    self: *Terminal,
+    comptime action: Stream.Action.Tag,
+    value: Stream.Action.Value(action),
+) bool {
+    const frame = &self.progress_redraw;
+    if (frame.phase == .idle and action != .restore_cursor) return false;
+    const screen = self.screens.active;
+    switch (action) {
+        .restore_cursor => {
+            frame.* = .{ .phase = .restored };
+            return false;
+        },
+        .set_mode => if (frame.phase == .restored and value.mode == .synchronized_output and
+            self.hasProgressAnchor())
+        {
+            frame.phase = .started;
+            return false;
+        },
+        .carriage_return => if (frame.phase == .started or frame.phase == .writing) {
+            if (screen.cursor.page_row.wrap_continuation) frame.wrapped = true;
+            frame.phase = .home;
+            return false;
+        },
+        .cursor_up => if (frame.phase == .home and value.value == 1) {
+            frame.phase = .up;
+            return false;
+        },
+        .erase_line_complete => if (frame.phase == .up and !value and screen.protected_mode != .iso and
+            self.eraseProgressLine())
+        {
+            frame.phase = .writing;
+            frame.lines +|= 1;
+            return true;
+        },
+        .print, .print_slice, .set_attributes => if (frame.phase == .writing) return false,
+        .cursor_down => if (frame.phase == .home and frame.wrapped and value.value == frame.lines) {
+            if (screen.saved_cursor_pin) |anchor| {
+                if (!anchor.garbage) {
+                    screen.cursor.pending_wrap = false;
+                    screen.cursorToPin(anchor.*);
+                    frame.* = .{};
+                    return true;
+                }
+            }
+        },
+        else => {},
+    }
+    frame.* = .{};
+    return false;
+}
+
+fn hasProgressAnchor(self: *const Terminal) bool {
+    const screen = self.screens.active;
+    const anchor = screen.saved_cursor_pin orelse return false;
+    return self.screens.active_key == .primary and !screen.no_scrollback and
+        !self.modes.get(.origin) and self.modes.get(.wraparound) and
+        self.scrolling_region.top == 0 and self.scrolling_region.bottom == self.rows - 1 and
+        self.scrolling_region.left == 0 and self.scrolling_region.right == self.cols - 1 and
+        screen.cursor.semantic_content == .output and screen.cursor.x == 0 and
+        !anchor.garbage and anchor.eql(screen.cursor.page_pin.*) and
+        !screen.cursor.page_row.wrap_continuation and !Cell.hasTextAny(anchor.cells(.all));
+}
+
+fn eraseProgressLine(self: *Terminal) bool {
+    const screen = self.screens.active;
+    // CUU has already moved up one row. Skip any wrapped part of the
+    // item we just printed, then find the first row of the previous item.
+    var target = screen.cursor.page_pin.*;
+    if (target.x != 0) return false;
+    if (self.progress_redraw.lines > 0) {
+        while (target.down(1)) |below| {
+            if (!target.rowAndCell().row.wrap or !below.rowAndCell().row.wrap_continuation) break;
+            target = target.up(1) orelse return false;
+        }
+    }
+    while (target.rowAndCell().row.wrap_continuation) {
+        const prev = target.up(1) orelse return false;
+        if (!prev.rowAndCell().row.wrap) return false;
+        target = prev;
+    }
+    if (!target.eql(screen.cursor.page_pin.*)) {
+        self.progress_redraw.wrapped = true;
+        screen.cursorToPin(target);
+    }
+
+    // A resize can arrive halfway through a label. Reserve its original
+    // width so reflow does not move the next item into the space we are
+    // still writing. Use real spaces since reflow trims empty cells.
+    screen.noteScrollbackEdit();
+    var it = target.rowIterator(.right_down, null);
+    while (it.next()) |pin| {
+        const row = pin.rowAndCell().row;
+        if (!pin.eql(target) and !row.wrap_continuation) break;
+        const cells = pin.cells(.all);
+        var end = cells.len;
+        if (!row.wrap) {
+            while (end > 0 and cells[end - 1].isEmpty()) end -= 1;
+        }
+        const page = pin.node.page();
+        page.clearCells(row, 0, end, Cell.init(' '));
+        page.clearCells(row, end, cells.len, screen.blankCell());
+        row.dirty = true;
+        if (!row.wrap) break;
+    }
+    return true;
 }
 
 /// Move the cursor up by screen rows, including soft-wrapped rows.
@@ -6089,6 +6217,7 @@ pub fn plainStringUnwrapped(self: *Terminal, alloc: Allocator) ![]const u8 {
 /// this will reuse the existing memory. In the latter case, memory may
 /// be wasted (since its unused) but it isn't leaked.
 pub fn fullReset(self: *Terminal) void {
+    self.progress_redraw = .{};
     // Ensure we're back on primary screen
     self.screens.switchTo(.primary);
 
@@ -6139,6 +6268,7 @@ pub fn fullReset(self: *Terminal) void {
 /// reset does: left and right margins, the cursor style, the color palette,
 /// modifyOtherKeys, and the XTCHECKSUM variant.
 pub fn softReset(self: *Terminal) void {
+    self.progress_redraw = .{};
     const reset_modes = [_]modespkg.Mode{
         .cursor_visible,
         .insert,
@@ -12583,6 +12713,101 @@ test "Terminal: writable scrollback Terrabuild refresh while scrolled back" {
     defer rendered.deinit();
     try render_state.string(&rendered.writer, null);
     try testing.expect(std.mem.startsWith(u8, rendered.written(), "task 1 done"));
+}
+
+test "Terminal: Terrabuild redraw stays anchored across rapid resizes" {
+    const alloc = testing.allocator;
+    var t = try init(testing.io, alloc, .{ .rows = 6, .cols = 60 });
+    defer t.deinit(alloc);
+    var stream = t.vtStream();
+    defer stream.deinit();
+
+    const tasks = [_][]const u8{ "dist toolchains/dotnet-aspnet", "src/libs/Models", "src/tools/StandardArtworkImport.Tests" };
+    stream.nextSlice("Processing tasks\r\n");
+    for (tasks) |task| {
+        stream.nextSlice("\x1b[33m ⠁ \x1b[0m ");
+        stream.nextSlice(task);
+        stream.nextSlice("\r\n\x1b7");
+    }
+
+    for ([_]size.CellCountInt{ 18, 9, 44, 13, 60 }, [_]size.CellCountInt{ 3, 8, 2, 4, 6 }) |cols, rows| {
+        try t.resize(alloc, .{ .cols = cols, .rows = rows });
+        for (0..3) |frame| {
+            stream.nextSlice("\x1b8\x1b[?2026h");
+            for (0..tasks.len) |i| {
+                stream.nextSlice("\r\x1b[1A\x1b[2K\x1b[32m ✔ \x1b[0m ");
+                const task = tasks[tasks.len - i - 1];
+                stream.nextSlice(task[0..8]);
+                if (frame == 1 and i == 0) {
+                    // A resize releases the rendering hold even if the
+                    // application has only sent part of a task label.
+                    try t.resize(alloc, .{ .cols = 7, .rows = 2 });
+                }
+                stream.nextSlice(task[8..]);
+            }
+            stream.nextSlice("\r\x1b[3B\x1b[?2026l\x1b7");
+        }
+        const screen = t.screens.active;
+        const text = try screen.dumpStringAllocUnwrapped(alloc, .{ .screen = .{} });
+        defer alloc.free(text);
+        try testing.expectEqualStrings("Processing tasks\n ✔  dist toolchains/dotnet-aspnet\n ✔  src/libs/Models\n ✔  src/tools/StandardArtworkImport.Tests", text);
+        try testing.expect(!Cell.hasTextAny(screen.cursor.page_pin.cells(.all)));
+    }
+}
+
+test "Terminal: Terrabuild redraws a large task list across page boundaries" {
+    const alloc = testing.allocator;
+    var t = try init(testing.io, alloc, .{ .rows = 12, .cols = 80 });
+    defer t.deinit(alloc);
+    var stream = t.vtStream();
+    defer stream.deinit();
+    const label = "  ⦙ src/tools/StandardArtworkImport.Tests";
+    var expected: std.Io.Writer.Allocating = .init(alloc);
+    defer expected.deinit();
+    stream.nextSlice("Processing tasks\r\n");
+    try expected.writer.writeAll("Processing tasks");
+    for (0..125) |i| {
+        var buf: [128]u8 = undefined;
+        stream.nextSlice(try std.fmt.bufPrint(&buf, "\x1b[33m ⠁ \x1b[0m {s}{d}\r\n\x1b7", .{ label, i }));
+        try expected.writer.print("\n ✔  {s}{d}", .{ label, i });
+    }
+    t.scrollViewport(.top);
+    for (0..16) |frame| {
+        try t.resize(alloc, .{ .cols = @intCast(4 + frame * 17 % 81), .rows = @intCast(2 + frame * 5 % 44) });
+        stream.nextSlice("\x1b8\x1b[?2026h");
+        for (0..125) |item| {
+            var buf: [128]u8 = undefined;
+            stream.nextSlice("\r\x1b[1A\x1b[2K\x1b[32m ✔ \x1b[0m ");
+            if (item == 45) try t.resize(alloc, .{ .cols = @intCast(6 + frame * 13 % 65), .rows = 5 });
+            stream.nextSlice(try std.fmt.bufPrint(&buf, "{s}{d}", .{ label, 124 - item }));
+        }
+        stream.nextSlice("\r\x1b[125B\x1b[?2026l\x1b7");
+        const screen = t.screens.active;
+        const text = try screen.dumpStringAllocUnwrapped(alloc, .{ .screen = .{} });
+        defer alloc.free(text);
+        try testing.expectEqualStrings(expected.written(), text);
+        try testing.expect(!Cell.hasTextAny(screen.cursor.page_pin.cells(.all)));
+    }
+}
+
+test "Terminal: row editing keeps physical rows outside anchored progress redraws" {
+    const alloc = testing.allocator;
+    for ([_][]const u8{
+        "\x1b7\x1b8", // Restore without synchronized output.
+        "\x1b[?2026h", // Synchronized output without a restore.
+        "\x1b7\x1b8\x1b[?2026h\x1b[1G", // Explicit cursor positioning.
+    }) |prefix| {
+        var t = try init(testing.io, alloc, .{ .rows = 3, .cols = 5 });
+        defer t.deinit(alloc);
+        var stream = t.vtStream();
+        defer stream.deinit();
+        stream.nextSlice("abcdeFGHI\r\n");
+        stream.nextSlice(prefix);
+        stream.nextSlice("\r\x1b[1A\x1b[2KOK\r\x1b[1B\x1b[?2026l");
+        const text = try t.screens.active.dumpStringAlloc(alloc, .{ .screen = .{} });
+        defer alloc.free(text);
+        try testing.expectEqualStrings("abcde\nOK", text);
+    }
 }
 
 test "Terminal: row editing moves through wrapped rows in active and scrollback" {

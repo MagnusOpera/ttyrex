@@ -190,6 +190,7 @@ pub const StreamHandler = struct {
         comptime action: Stream.Action.Tag,
         value: Stream.Action.Value(action),
     ) void {
+        if (self.terminal.progressRedraw(action, value)) return;
         self.vtFallible(action, value) catch |err| vtFailed(action, err);
     }
 
