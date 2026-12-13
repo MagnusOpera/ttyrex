@@ -2863,9 +2863,10 @@ pub fn semanticPrompt(
             // The k (kind) option specifies the type of prompt:
             // regular primary prompt (k=i or default),
             // right-side prompts (k=r), or prompts for continuation lines (k=c or k=s).
-            self.screens.active.cursorSetSemanticContent(.{
-                .prompt = cmd.readOption(.prompt_kind) orelse .initial,
-            });
+            const kind = cmd.readOption(.prompt_kind) orelse .initial;
+            const screen = self.screens.active;
+            screen.cursorSetSemanticContent(.{ .prompt = kind });
+            screen.cursor.painting_prompt = kind == .initial;
         },
 
         .end_prompt_start_input => {
@@ -19008,6 +19009,45 @@ test "Terminal: resize prompt redraw clears prompts that reflow splits or joins"
         try testing.expectEqualStrings(case.text, str);
         try testing.expectEqual(case.x, t.screens.active.cursor.x);
         try testing.expectEqual(case.y, t.screens.active.cursor.y);
+    }
+}
+
+test "Terminal: resizing preserves a Bash prompt during redraw" {
+    const alloc = testing.allocator;
+    const prompt_start = "\x1b]133;P;k=i\x07";
+    const prompt_prefix = "\x1b[48;2;82;127;163mhost\x1b[0m\xee\x82\xb0";
+    const prompt_suffix = "~/src/project (main) >\x1b]133;B\x07";
+    const output = "build done\n1\n2\n3\n4\n5\n";
+
+    for ([_]struct {
+        old_cols: size.CellCountInt = 80,
+        cols: size.CellCountInt,
+        rows: size.CellCountInt = 6,
+    }{
+        .{ .cols = 80, .rows = 3 },
+        .{ .cols = 80, .rows = 9 },
+        .{ .cols = 40 },
+        .{ .cols = 100 },
+        .{ .cols = 5 },
+        .{ .cols = 4 },
+        .{ .old_cols = 4, .cols = 80 },
+    }) |case| {
+        var t = try init(testing.io, alloc, .{ .cols = case.old_cols, .rows = 6 });
+        defer t.deinit(alloc);
+        var stream = t.vtStream();
+        defer stream.deinit();
+        stream.nextSlice("build done\r\n1\r\n2\r\n3\r\n4\r\n5\r\n" ++
+            "\x1b]133;A;redraw=last\x07");
+
+        // Readline can have the rest of its redraw in flight when the
+        // terminal is resized after receiving the first prompt cells.
+        stream.nextSlice("\r\x1b[K\r" ++ prompt_start ++ prompt_prefix);
+        try t.resize(alloc, .{ .cols = case.cols, .rows = case.rows });
+        stream.nextSlice(prompt_suffix);
+
+        const contents = try t.screens.active.dumpStringAllocUnwrapped(alloc, .{ .screen = .{} });
+        defer alloc.free(contents);
+        try testing.expectEqualStrings(output ++ "host\xee\x82\xb0~/src/project (main) >", contents);
     }
 }
 

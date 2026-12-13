@@ -192,6 +192,9 @@ pub const Cursor = struct {
     semantic_content: pagepkg.Cell.SemanticContent = .output,
     semantic_content_clear_eol: bool = false,
 
+    /// Readline explicitly started painting the primary prompt with OSC 133;P.
+    painting_prompt: bool = false,
+
     /// The pointers into the page list where the cursor is currently
     /// located. This makes it faster to move the cursor.
     page_pin: *PageList.Pin,
@@ -2168,6 +2171,15 @@ pub inline fn resize(
             opts.prompt_redraw,
             opts.reflow and opts.cols != self.pages.cols,
         ) orelse break :prompt null;
+
+        // Preserve a Bash prompt that is still being drawn so reflow moves
+        // the received text with the cursor. On width changes, reserve
+        // the old rows of explicit continuation lines for the shell redraw.
+        if (opts.prompt_redraw == .last and self.cursor.painting_prompt and
+            (opts.cols == self.pages.cols or start.rowAndCell().row.semantic_prompt == .prompt))
+        {
+            break :prompt null;
+        }
         try tw.check(.prompt_pin);
         break :prompt try self.pages.trackPin(start);
     };
@@ -2991,6 +3003,7 @@ pub fn cursorSetSemanticContent(self: *Screen, t: union(enum) {
     input: enum { clear_explicit, clear_eol },
 }) void {
     const cursor = &self.cursor;
+    cursor.painting_prompt = false;
 
     switch (t) {
         .output => {
