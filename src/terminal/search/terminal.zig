@@ -528,6 +528,32 @@ test "viewport matches are cached until the next feed" {
     try testing.expectEqual(3, (try search.viewportMatches()).len);
 }
 
+test "writable scrollback refreshes cached search results" {
+    const alloc = testing.allocator;
+    var t: Terminal = try .init(testing.io, alloc, .{
+        .cols = 10,
+        .rows = 2,
+    });
+    defer t.deinit(alloc);
+    var stream = t.vtStream();
+    defer stream.deinit();
+    stream.nextSlice("Fizz\r\nBuzz\r\nBang");
+    t.scrollViewport(.top);
+
+    var search: TerminalSearch = try .init(alloc, "Fizz");
+    defer search.deinit(&t);
+    search.feed(&t, true);
+    while (search.tick() != .complete) search.feed(&t, false);
+    try testing.expectEqual(1, search.activeScreenSearch().?.matchesLen());
+    try testing.expectEqual(1, (try search.viewportMatches()).len);
+
+    stream.nextSlice("\r\x1b[2A\x1b[2KFuzz");
+    search.feed(&t, false);
+    while (search.tick() != .complete) search.feed(&t, false);
+    try testing.expectEqual(0, search.activeScreenSearch().?.matchesLen());
+    try testing.expectEqual(0, (try search.viewportMatches()).len);
+}
+
 test "select after active screen removal" {
     const alloc = testing.allocator;
     const io = testing.io;
