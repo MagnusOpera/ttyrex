@@ -348,7 +348,7 @@ fn writeBashCompletions(writer: *std.Io.Writer, comptime os: std.Target.Os.Tag) 
         \\  return 0
         \\}
         \\
-        \\complete -o nospace -o bashdefault -F _ghostty ghostty
+        \\complete -o nospace -o bashdefault -F _ghostty ttyrex
         \\
     );
 }
